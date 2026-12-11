@@ -15,22 +15,22 @@ const LAMPORTS_PER_SOL = 1_000_000_000n;
 
 interface HelloMessage {
   type: 'hello';
-  protocol: string;
+  protocol: typeof PROTOCOL;
   seed: string;
   universe: {
     program: string;
-    quote: string;
-    mayhem: string;
-    exclude_cashback: boolean;
-    sample: { hash: string; modulus: number; residue: number };
+    quote: 'SOL';
+    mayhem: 'excluded';
+    exclude_cashback: true;
+    sample: { hash: 'sha256'; modulus: number; residue: number };
   };
   capital: { lamports: string };
   caps: {
     max_open_positions: number;
     max_order_bps_of_real_reserve: number;
     max_orders_per_batch: number;
-    shorts: boolean;
-    leverage: boolean;
+    shorts: false;
+    leverage: false;
   };
   latency_slots: number;
   fees: {
@@ -40,6 +40,11 @@ interface HelloMessage {
     priority_fee_lamports: string;
     failed_tx_bps: number;
   };
+}
+
+interface Shareholder {
+  address: string;
+  share_bps: number;
 }
 
 interface TradeEvent {
@@ -54,34 +59,75 @@ interface TradeEvent {
   virtual_token_reserves: string;
   real_sol_reserves: string;
   real_token_reserves: string;
+  fee_recipient: string;
   fee_basis_points: string;
+  fee: string;
   creator: string;
   creator_fee_basis_points: string;
+  creator_fee: string;
+  track_volume: boolean;
+  total_unclaimed_tokens: string;
+  total_claimed_tokens: string;
+  current_sol_volume: string;
+  last_update_timestamp: string;
+  ix_name: string;
+  mayhem_mode: boolean;
+  cashback_fee_basis_points: string;
+  cashback: string;
+  buyback_fee_basis_points: string;
+  buyback_fee: string;
+  shareholders: Shareholder[];
+  quote_mint: string;
   quote_amount: string;
   virtual_quote_reserves: string;
   real_quote_reserves: string;
+  holder_rewards_bps: string;
+  holder_rewards: string;
+  creator_fee_unclaimed: string;
   slot: number;
+  signature: string;
+  block_time: number | null;
   chain_seq: number;
 }
 
 interface CreateEvent {
   event: 'CreateEvent';
+  name: string;
+  symbol: string;
+  uri: string;
   mint: string;
-  creator: string;
+  bonding_curve: string;
   user: string;
+  creator: string;
+  timestamp: string;
   virtual_token_reserves: string;
   virtual_sol_reserves: string;
   real_token_reserves: string;
+  token_total_supply: string;
+  token_program: string;
+  is_mayhem_mode: boolean;
+  is_cashback_enabled: boolean;
+  quote_mint: string;
   virtual_quote_reserves: string;
   creator_fee_bps: string;
+  is_holder_reward: boolean;
+  depth: number;
   slot: number;
+  signature: string;
+  block_time: number | null;
   chain_seq: number;
 }
 
 interface CompleteEvent {
   event: 'CompleteEvent';
+  user: string;
   mint: string;
+  bonding_curve: string;
+  timestamp: string;
+  quote_mint: string;
   slot: number;
+  signature: string;
+  block_time: number | null;
   chain_seq: number;
 }
 
@@ -96,12 +142,25 @@ interface Mark {
   real_quote_reserves: string;
 }
 
+type RejectReason =
+  | 'max_slippage'
+  | 'max_open_positions'
+  | 'max_order_size'
+  | 'max_orders_per_batch'
+  | 'insufficient_cash'
+  | 'insufficient_tokens'
+  | 'not_in_universe'
+  | 'token_complete'
+  | 'zero_amount'
+  | 'duplicate_client_id'
+  | 'after_end';
+
 interface Fill {
   client_id: string;
   mint: string;
   side: 'buy' | 'sell';
   status: 'filled' | 'rejected' | 'failed';
-  reason: string | null;
+  reason: RejectReason | null;
   decided_slot: number;
   slot: number;
   quote_lamports: string;
@@ -214,7 +273,7 @@ const PARAMS = {
   portfolioDrawdownLimitBps: 2500, // stop new entries at 25% portfolio drawdown (50% guardrail)
   emergencyCutNetBps: -400, // tighter loser cut if drawdown limit reached
   mintCooldownSlots: 150,
-  maxEntriesPerMint: 2,
+  maxEntriesPerMint: 1,
 
   // Execution slippage tolerances (2-slot latency aware)
   buySlippageBps: 350,
@@ -471,6 +530,9 @@ class ContrarianReclaimBot {
       this.pending.delete(f.client_id);
 
       const m = this.mints.get(f.mint);
+      if (m !== undefined && (f.reason === 'token_complete' || f.client_id.startsWith('_complete_'))) {
+        m.complete = true;
+      }
       if (f.side === 'buy' && f.status === 'filled') {
         if (m !== undefined) {
           m.timesEntered += 1;
@@ -585,7 +647,7 @@ class ContrarianReclaimBot {
 
         const pFee = BigInt(ev.fee_basis_points);
         const cFee = BigInt(ev.creator_fee_basis_points);
-        if (pFee > 0n) {
+        if (pFee > 0n || cFee > 0n) {
           m.totalFeeBps = pFee + cFee;
         }
 
@@ -982,21 +1044,46 @@ async function writeReplyLine(line: string): Promise<void> {
 async function main(): Promise<void> {
   const encoder = new TextEncoder();
   let bot: ContrarianReclaimBot | null = null;
+  let batches = 0;
 
   for await (const line of readNdjsonLines(process.stdin)) {
     if (line.trim() === '') continue;
-    const msg = JSON.parse(line) as HelloMessage | BatchMessage | DoneMessage;
+    const raw: unknown = JSON.parse(line);
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      throw new Error('Harness message must be a JSON object');
+    }
+    const msg = raw as HelloMessage | BatchMessage | DoneMessage;
 
     if (msg.type === 'hello') {
+      if (bot !== null) {
+        throw new Error('Received duplicate hello');
+      }
       if (msg.protocol !== PROTOCOL) {
-        throw new Error(`Unsupported protocol: ${msg.protocol}`);
+        throw new Error(`Unsupported protocol: ${String(msg.protocol)}`);
       }
       bot = new ContrarianReclaimBot(msg);
     } else if (msg.type === 'batch') {
       if (bot === null) {
         throw new Error('Received batch before hello');
       }
+      if (
+        !Number.isSafeInteger(msg.seq) ||
+        !Number.isSafeInteger(msg.slot) ||
+        !Array.isArray(msg.events) ||
+        !Array.isArray(msg.marks) ||
+        !Array.isArray(msg.fills) ||
+        typeof msg.account !== 'object' ||
+        msg.account === null ||
+        !Array.isArray(msg.account.positions)
+      ) {
+        throw new Error(`Malformed batch message at seq ${String(msg.seq)}`);
+      }
       const orders = bot.onBatch(msg);
+      if (orders.length > bot.hello.caps.max_orders_per_batch) {
+        throw new Error(
+          `Batch ${msg.seq}: ${orders.length} orders exceeds cap ${bot.hello.caps.max_orders_per_batch}`,
+        );
+      }
       const reply: ReplyMessage = {
         type: 'reply',
         seq: msg.seq,
@@ -1015,10 +1102,22 @@ async function main(): Promise<void> {
       } else {
         await writeReplyLine(`${text}\n`);
       }
+      batches += 1;
     } else if (msg.type === 'done') {
+      if (bot === null) {
+        throw new Error('Received done before hello');
+      }
       return;
+    } else {
+      throw new Error(`Unknown harness message type: ${String((raw as { type?: unknown }).type)}`);
     }
   }
+
+  throw new Error(
+    bot === null
+      ? 'Input ended before hello'
+      : `Input ended before done (after ${batches} batches)`,
+  );
 }
 
 main().catch((err: unknown) => {
